@@ -1,0 +1,16 @@
+PySide6>=6.5
+numpy>=1.24
+scipy>=1.10
+lameenc>=1.7
+# 1.2: song import, audio -> MIDI, scanning
+mido>=1.3
+onnxruntime>=1.17
+Pillow>=10
+pypdfium2>=4
+opencv-python-headless>=4.8
+# chord-sheet OCR (rapidocr-onnxruntime itself is installed with --no-deps by install.sh / run.sh,
+# because its dependency "opencv-python" would clash with Qt; these are the rest of its needs)
+pyclipper
+PyYAML
+Shapely
+six

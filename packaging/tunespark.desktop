@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=TuneSpark
+GenericName=Songwriting for beginners
+Comment=Draw a tune, add chords, pick a band, export MP3 or MIDI
+Exec=@EXEC@
+Icon=tunespark
+Terminal=false
+Categories=AudioVideo;Audio;Midi;Music;Education;
+Keywords=music;song;melody;chords;midi;songwriting;
+StartupWMClass=tunespark

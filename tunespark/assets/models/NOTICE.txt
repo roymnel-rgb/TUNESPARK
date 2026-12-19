@@ -1,0 +1,5 @@
+basic_pitch.onnx is the "Basic Pitch" automatic music transcription model
+(ICASSP 2022) by Spotify, released under the Apache License 2.0.
+https://github.com/spotify/basic-pitch   —   https://www.apache.org/licenses/LICENSE-2.0
+It is used unchanged; TuneSpark supplies its own audio windowing, note decoding,
+clean-up, tempo detection and quantisation around it.

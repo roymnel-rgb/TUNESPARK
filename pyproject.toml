@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "tunespark"
+version = "1.2.0"
+description = "Write your own songs: draw a tune, get chords, pick a band, export MP3 and MIDI."
+requires-python = ">=3.10"
+dependencies = ["PySide6>=6.5", "numpy>=1.24", "scipy>=1.10", "lameenc>=1.7",
+  "mido>=1.3", "onnxruntime>=1.17", "Pillow>=10", "pypdfium2>=4", "opencv-python-headless>=4.8"]
+
+[project.gui-scripts]
+tunespark = "tunespark.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["tunespark*"]
+
+[tool.setuptools.package-data]
+tunespark = ["assets/*", "assets/models/*"]
