@@ -33,13 +33,27 @@ release and only fall back to a pre-release if no final release is listed at
 all -- which is both more correct for a CI build and avoids the preview
 license entirely in the common case.
 
-This script finds the installed buildozer package and patches two methods
+Separately again: even picking a final release, sdkmanager still prompts to
+accept that package's license, and buildozer only auto-answers those prompts
+(piping "y" via pexpect) when `android.accept_sdk_license` is set True in
+buildozer.spec -- which defaults False and, like android.skip_update above,
+can't be made to stick in buildozer.spec across invocations. Confirmed by a
+CI run that got a real final build-tools version this time, and failed
+anyway with "Accept? (y/N): Skipping following packages as the license is
+not accepted" for the plain android-sdk-license itself. Patches
+_android_update_sdk to always auto-accept, which is what every unattended CI
+build wants anyway.
+
+This script finds the installed buildozer package and patches three methods
 in targets/android.py:
   - _android_list_build_tools_versions: also keeps each version's original,
     un-mangled string alongside the parsed Version used for sorting.
   - _install_android_packages: installs using that original string instead
     of str(latest_v_build_tools), preserving the hyphen -- and picks the
     latest non-prerelease version when one is available.
+  - _android_update_sdk: always auto-accepts SDK license prompts, instead of
+    only when a buildozer.spec setting (that can't survive across
+    pyside6-android-deploy invocations) says to.
 
 It's idempotent (safe to run more than once) and fails loudly (non-zero
 exit, ::error:: annotation) if buildozer's source no longer matches what it
@@ -138,6 +152,21 @@ def main() -> int:
                 self._android_update_sdk(f"build-tools;{raw}")
                 installed_v_build_tools = latest_v_build_tools'''
 
+    old_accept = '''    def _android_update_sdk(self, *sdkmanager_commands):
+        """Update the tools and package-tools if possible"""
+        auto_accept_license = self.buildozer.config.getbooldefault(
+            'app', 'android.accept_sdk_license', False)'''
+
+    new_accept = '''    def _android_update_sdk(self, *sdkmanager_commands):
+        """Update the tools and package-tools if possible"""
+        # Patched (see scripts/patch_buildozer_build_tools.py): always
+        # auto-accept SDK license prompts. The original gated this on a
+        # buildozer.spec setting, but buildozer.spec can't be made to carry
+        # a setting across separate pyside6-android-deploy invocations (see
+        # the other patches in this file for why), and an unattended CI
+        # build always wants licenses auto-accepted anyway.
+        auto_accept_license = True'''
+
     changed = False
 
     if old_list_fn in src:
@@ -158,6 +187,17 @@ def main() -> int:
         print("[patch] _install_android_packages already patched, skipping")
     else:
         print("::error::_install_android_packages's build-tools block in "
+              f"{path} didn't match the expected source -- buildozer's "
+              "internals may have changed. See docs/ANDROID.md.", file=sys.stderr)
+        return 1
+
+    if old_accept in src:
+        src = src.replace(old_accept, new_accept)
+        changed = True
+    elif "# Patched (see scripts/patch_buildozer_build_tools.py): always" in src:
+        print("[patch] _android_update_sdk already patched, skipping")
+    else:
+        print("::error::_android_update_sdk in "
               f"{path} didn't match the expected source -- buildozer's "
               "internals may have changed. See docs/ANDROID.md.", file=sys.stderr)
         return 1
