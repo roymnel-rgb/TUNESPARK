@@ -58,29 +58,30 @@ jobs:
           set -euo pipefail
           VERSION="${{ steps.pyside.outputs.version }}"
           mkdir -p android-wheels
-          INDEX_URL="https://download.qt.io/official_releases/QtForPython/pyside6/"
-          echo "Looking for a PySide6-$VERSION-android-aarch64 folder under $INDEX_URL ..."
-          curl -fsSL "$INDEX_URL" -o /tmp/index.html
-          FOLDER=$(grep -oE "PySide6-$VERSION[^\"/]*-android-aarch64" /tmp/index.html | head -1 || true)
-          if [ -z "$FOLDER" ]; then
-            echo "::error::Could not find an android-aarch64 wheel folder for PySide6 $VERSION under $INDEX_URL."
-            echo "Open that URL in a browser, find the closest matching version, and either:"
-            echo "  (a) bump the VERSION pin in this workflow's 'Pin PySide6...' step to a version Qt *has* published Android wheels for, or"
-            echo "  (b) hardcode FOLDER below to that exact folder name, then re-run."
-            exit 1
-          fi
-          echo "Found folder: $FOLDER"
-          FOLDER_URL="${INDEX_URL}${FOLDER}/"
-          curl -fsSL "$FOLDER_URL" -o /tmp/folder.html
-          PYSIDE_WHL=$(grep -oE '"PySide6-[^"]*\.whl"' /tmp/folder.html | tr -d '"' | head -1)
-          SHIBOKEN_WHL=$(grep -oE '"shiboken6-[^"]*\.whl"' /tmp/folder.html | tr -d '"' | head -1)
+          PYSIDE_INDEX="https://download.qt.io/official_releases/QtForPython/pyside6/"
+          SHIBOKEN_INDEX="https://download.qt.io/official_releases/QtForPython/shiboken6/"
+          # Qt publishes these as flat files (not in a per-version subfolder), one
+          # per (version, cpython abi tag, arch), e.g.
+          #   pyside6-6.12.1-6.12.1-cp310-abi3-android_aarch64.whl
+          #   shiboken6-6.12.1-6.12.1-cp310-abi3-android_aarch64.whl
+          # The filename casing of "pyside6"/"PySide6" has flipped between Qt
+          # releases, so match case-insensitively.
+          echo "Looking for PySide6 $VERSION's android_aarch64 wheel ..."
+          curl -fsSL "$PYSIDE_INDEX" -o /tmp/pyside_index.html
+          curl -fsSL "$SHIBOKEN_INDEX" -o /tmp/shiboken_index.html
+          PYSIDE_WHL=$(grep -ioE "pyside6-$VERSION-$VERSION-[a-z0-9]+-[a-z0-9]+-android_aarch64\.whl" /tmp/pyside_index.html | head -1 || true)
+          SHIBOKEN_WHL=$(grep -ioE "shiboken6-$VERSION-$VERSION-[a-z0-9]+-[a-z0-9]+-android_aarch64\.whl" /tmp/shiboken_index.html | head -1 || true)
           if [ -z "$PYSIDE_WHL" ] || [ -z "$SHIBOKEN_WHL" ]; then
-            echo "::error::Found the folder ($FOLDER) but couldn't find both .whl files inside it. Check $FOLDER_URL by hand."
+            echo "::error::Couldn't find both android_aarch64 wheels for PySide6/shiboken6 $VERSION."
+            echo "pyside6 match: '${PYSIDE_WHL:-<none>}', shiboken6 match: '${SHIBOKEN_WHL:-<none>}'"
+            echo "Open $PYSIDE_INDEX and $SHIBOKEN_INDEX in a browser, find the closest version Qt"
+            echo "*has* published Android wheels for, and bump the VERSION pin in this workflow's"
+            echo "'Pin PySide6...' step to match, then re-run."
             exit 1
           fi
           echo "Downloading $PYSIDE_WHL and $SHIBOKEN_WHL ..."
-          curl -fsSL "${FOLDER_URL}${PYSIDE_WHL}" -o "android-wheels/${PYSIDE_WHL}"
-          curl -fsSL "${FOLDER_URL}${SHIBOKEN_WHL}" -o "android-wheels/${SHIBOKEN_WHL}"
+          curl -fsSL "${PYSIDE_INDEX}${PYSIDE_WHL}" -o "android-wheels/${PYSIDE_WHL}"
+          curl -fsSL "${SHIBOKEN_INDEX}${SHIBOKEN_WHL}" -o "android-wheels/${SHIBOKEN_WHL}"
           echo "pyside_whl=android-wheels/${PYSIDE_WHL}" >> "$GITHUB_OUTPUT"
           echo "shiboken_whl=android-wheels/${SHIBOKEN_WHL}" >> "$GITHUB_OUTPUT"
 
