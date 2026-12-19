@@ -21,12 +21,25 @@ Google's SDK repo (the real one is "build-tools;38.0.0-rc2"), so
 `sdkmanager --install` fails outright and the whole build fails with it.
 There is no buildozer.spec key to pin/override "latest" directly.
 
+Separately: even once the id is built correctly, "the latest" can still be a
+pre-release (e.g. 38.0.0-rc2, with no final 38.0.0 release yet). Pre-release
+SDK packages carry their own separate Google license that our non-interactive
+`yes | sdkmanager ...` doesn't accept (confirmed by a CI run that got past
+the id-mangling bug, then failed with "Skipping following packages as the
+license is not accepted: Android SDK Build-Tools 38-rc2" followed by "Aidl
+not found"). Rather than teach the workflow to accept yet another license
+text non-interactively, this patch makes buildozer prefer the latest *final*
+release and only fall back to a pre-release if no final release is listed at
+all -- which is both more correct for a CI build and avoids the preview
+license entirely in the common case.
+
 This script finds the installed buildozer package and patches two methods
 in targets/android.py:
   - _android_list_build_tools_versions: also keeps each version's original,
     un-mangled string alongside the parsed Version used for sorting.
   - _install_android_packages: installs using that original string instead
-    of str(latest_v_build_tools), preserving the hyphen.
+    of str(latest_v_build_tools), preserving the hyphen -- and picks the
+    latest non-prerelease version when one is available.
 
 It's idempotent (safe to run more than once) and fails loudly (non-zero
 exit, ::error:: annotation) if buildozer's source no longer matches what it
@@ -104,7 +117,14 @@ def main() -> int:
                 self._android_update_sdk(f"build-tools;{latest_v_build_tools}")
                 installed_v_build_tools = latest_v_build_tools'''
 
-    new_install = '''        latest_v_build_tools = sorted(available_v_build_tools)[-1]
+    new_install = '''        # Patched (see scripts/patch_buildozer_build_tools.py): prefer the
+        # latest *final* release over a pre-release (pre-releases carry
+        # their own separate license that non-interactive installs can't
+        # accept), falling back to pre-releases only if no final release is
+        # listed at all.
+        _final_build_tools = [v for v in available_v_build_tools if not v.is_prerelease]
+        _build_tools_candidates = _final_build_tools or available_v_build_tools
+        latest_v_build_tools = sorted(_build_tools_candidates)[-1]
         if latest_v_build_tools > installed_v_build_tools:
             if not skip_upd:
                 # Patched (see scripts/patch_buildozer_build_tools.py): use
@@ -134,7 +154,7 @@ def main() -> int:
     if old_install in src:
         src = src.replace(old_install, new_install)
         changed = True
-    elif '"_patched_raw_build_tools_string",\n                              str(latest_v_build_tools))' in src:
+    elif "_final_build_tools = [v for v in available_v_build_tools if not v.is_prerelease]" in src:
         print("[patch] _install_android_packages already patched, skipping")
     else:
         print("::error::_install_android_packages's build-tools block in "
