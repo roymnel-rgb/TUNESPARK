@@ -9,7 +9,11 @@ from __future__ import annotations
 from collections import OrderedDict
 
 import numpy as np
-from scipy.signal import fftconvolve, lfilter
+
+try:
+    from scipy.signal import fftconvolve, lfilter
+except ImportError:  # no scipy wheel on this platform (e.g. Android) -- pure-numpy fallback
+    from .dsp import fftconvolve, lfilter
 
 from . import instruments as inst_lib
 from .chords import generate_backing
@@ -273,13 +277,19 @@ def render_note(inst_id: str, pitch: int, dur_s: float, vel: int, bright: float 
 def _hp_noise(n, fc, rng):
     x = rng.uniform(-1, 1, n)
     nyq = SR / 2
-    from scipy.signal import butter
+    try:
+        from scipy.signal import butter
+    except ImportError:
+        from .dsp import butter
     b, a = butter(2, min(fc / nyq, 0.99), "high")
     return lfilter(b, a, x)
 
 
 def _bp_noise(n, lo, hi, rng):
-    from scipy.signal import butter
+    try:
+        from scipy.signal import butter
+    except ImportError:
+        from .dsp import butter
     b, a = butter(2, [lo / (SR / 2), min(hi / (SR / 2), 0.99)], "band")
     return lfilter(b, a, rng.uniform(-1, 1, n))
 

@@ -1,0 +1,122 @@
+name: Build Android APK
+
+# Runs the official Qt for Python Android deploy tool (pyside6-android-deploy),
+# which in turn drives buildozer / python-for-android. See docs/ANDROID.md for
+# the full story, including what this build leaves out for now and how to
+# debug it if (more likely "when", for a first run) a step below needs
+# adjusting -- Qt's own publish layout for its Android wheels isn't something
+# that can be tested from a sandboxed dev environment with restricted network
+# access, so this workflow is the first real place it gets exercised.
+#
+# Trigger it from the Actions tab ("Run workflow"), or it runs on every push
+# to main that touches app code.
+
+on:
+  workflow_dispatch: {}
+  push:
+    branches: [main]
+    paths:
+      - "tunespark/**"
+      - "main.py"
+      - "requirements-android.txt"
+      - ".github/workflows/android-apk.yml"
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: System packages buildozer/p4a need
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq autoconf libtool pkg-config zlib1g-dev \
+            libncurses-dev libffi-dev libssl-dev unzip build-essential
+
+      - name: Pin PySide6 to the version this app was built against
+        id: pyside
+        run: |
+          VERSION=6.12.1
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          python -m pip install --upgrade pip
+          pip install "PySide6==$VERSION"
+          pip install -r requirements-android.txt
+          pip install -r "$(python -c 'import PySide6, os; print(os.path.join(os.path.dirname(PySide6.__file__), "scripts", "requirements-android.txt"))')"
+
+      - name: Fetch the matching PySide6/shiboken6 Android wheels from Qt
+        id: wheels
+        run: |
+          set -euo pipefail
+          VERSION="${{ steps.pyside.outputs.version }}"
+          mkdir -p android-wheels
+          INDEX_URL="https://download.qt.io/official_releases/QtForPython/pyside6/"
+          echo "Looking for a PySide6-$VERSION-android-aarch64 folder under $INDEX_URL ..."
+          curl -fsSL "$INDEX_URL" -o /tmp/index.html
+          FOLDER=$(grep -oE "PySide6-$VERSION[^\"/]*-android-aarch64" /tmp/index.html | head -1 || true)
+          if [ -z "$FOLDER" ]; then
+            echo "::error::Could not find an android-aarch64 wheel folder for PySide6 $VERSION under $INDEX_URL."
+            echo "Open that URL in a browser, find the closest matching version, and either:"
+            echo "  (a) bump the VERSION pin in this workflow's 'Pin PySide6...' step to a version Qt *has* published Android wheels for, or"
+            echo "  (b) hardcode FOLDER below to that exact folder name, then re-run."
+            exit 1
+          fi
+          echo "Found folder: $FOLDER"
+          FOLDER_URL="${INDEX_URL}${FOLDER}/"
+          curl -fsSL "$FOLDER_URL" -o /tmp/folder.html
+          PYSIDE_WHL=$(grep -oE '"PySide6-[^"]*\.whl"' /tmp/folder.html | tr -d '"' | head -1)
+          SHIBOKEN_WHL=$(grep -oE '"shiboken6-[^"]*\.whl"' /tmp/folder.html | tr -d '"' | head -1)
+          if [ -z "$PYSIDE_WHL" ] || [ -z "$SHIBOKEN_WHL" ]; then
+            echo "::error::Found the folder ($FOLDER) but couldn't find both .whl files inside it. Check $FOLDER_URL by hand."
+            exit 1
+          fi
+          echo "Downloading $PYSIDE_WHL and $SHIBOKEN_WHL ..."
+          curl -fsSL "${FOLDER_URL}${PYSIDE_WHL}" -o "android-wheels/${PYSIDE_WHL}"
+          curl -fsSL "${FOLDER_URL}${SHIBOKEN_WHL}" -o "android-wheels/${SHIBOKEN_WHL}"
+          echo "pyside_whl=android-wheels/${PYSIDE_WHL}" >> "$GITHUB_OUTPUT"
+          echo "shiboken_whl=android-wheels/${SHIBOKEN_WHL}" >> "$GITHUB_OUTPUT"
+
+      # NDK r28c and the Android command-line tools are downloaded straight
+      # from dl.google.com by pyside6-android-deploy itself (cached under
+      # ~/.pyside6_android_deploy) when --ndk-path/--sdk-path are omitted, so
+      # there's no separate Android SDK setup step needed here.
+      - name: Build the APK
+        run: |
+          pyside6-android-deploy -f \
+            --name TuneSpark \
+            --wheel-pyside "${{ steps.wheels.outputs.pyside_whl }}" \
+            --wheel-shiboken "${{ steps.wheels.outputs.shiboken_whl }}" \
+            --extra-ignore-dirs tests,packaging,docs \
+            -v
+
+      - name: Find and upload the APK
+        if: always()
+        run: |
+          mkdir -p dist-apk
+          find . -name "*.apk" -not -path "*/dist-apk/*" -exec cp -v {} dist-apk/ \; || true
+          ls -la dist-apk || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: tunespark-apk
+          path: dist-apk/*.apk
+          if-no-files-found: warn
+
+      - name: Upload buildozer log on failure (for debugging)
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: buildozer-log
+          path: |
+            .buildozer/android/platform/build-*/build.log
+            .buildozer/logs/**
+          if-no-files-found: ignore

@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import numpy as np
-from scipy.signal import fftconvolve
+try:
+    from scipy.signal import fftconvolve
+except ImportError:  # no scipy wheel on this platform (e.g. Android) -- pure-numpy fallback
+    from .dsp import fftconvolve
 
 from . import instruments as inst_lib
 from . import synth

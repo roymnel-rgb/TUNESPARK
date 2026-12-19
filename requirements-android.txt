@@ -1,0 +1,15 @@
+# Dependencies for the Android build only (see docs/ANDROID.md).
+#
+# Deliberately NOT the same list as requirements.txt: scipy, onnxruntime,
+# opencv-python-headless, pypdfium2 and rapidocr-onnxruntime have no official
+# Android wheels, so they're left out here. TuneSpark already imports all of
+# them lazily (only when you actually open the audio-to-MIDI / scan-sheet /
+# scan-chord-sheet dialogs), so leaving them out doesn't crash the app -- it
+# just means those three import features aren't available in the APK build
+# yet, only on desktop. scipy is the one exception: it's used by the core
+# synth too, so synth.py/songsynth.py fall back to tunespark/dsp.py's
+# pure-numpy versions of the handful of scipy.signal calls they need
+# whenever scipy itself isn't importable (which is always true on Android).
+numpy>=1.24
+mido>=1.3
+lameenc>=1.7
