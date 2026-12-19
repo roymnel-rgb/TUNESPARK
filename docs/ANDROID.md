@@ -58,19 +58,48 @@ downloaded or exercised there. That's also why the workflow above, not a
 ordinary internet access, so the build can actually happen (and be watched,
 and iterated on) there, which it cannot in that sandbox.
 
-**Concretely, this means the workflow has not been run successfully yet.**
-The wheel-fetching and build steps are built from reading
-`pyside6-android-deploy`'s actual installed source in that environment (so
-the NDK version, the `main.py` requirement, the tool's flags, etc. are
-accurate for PySide6 6.12.1), but the one genuinely untested part is exactly
-where Qt publishes the prebuilt Android wheels for a given PySide6 version —
-that's inferred from Qt's documented layout, not observed. Trigger the
-workflow and, if the "Fetch the matching PySide6/shiboken6 Android wheels"
-step fails, open the `/official_releases/QtForPython/pyside6/` index it
-prints and see what's actually there for your pinned version — most likely
-fix is either bumping the pinned `PySide6==` version in the workflow to one
-Qt has published Android wheels for, or adjusting the folder-name pattern the
-step greps for.
+**The workflow has now produced a real, signed debug APK** (confirmed end to
+end on GitHub Actions: `.github/workflows/android-apk.yml`, run
+[50512509297](https://github.com/roymnel-rgb/TUNESPARK/actions/runs/50512509297),
+log ends with "Android packaging done! APK
+TuneSpark-0.1-arm64-v8a-debug.apk available in the bin directory", uploaded
+as the `tunespark-apk` workflow artifact, ~171 MB). Getting there took a few
+real, iteratively-diagnosed fixes (each confirmed against an actual CI run's
+log, not guessed) along the way, in case the same classes of bug resurface
+after a PySide6/buildozer/p4a version bump:
+
+* Qt publishes the Android wheels as flat files, not in a per-version
+  subfolder — see the "Fetch the matching ... wheels" step for the exact
+  pattern.
+* `pyside6-android-deploy` unconditionally wipes `buildozer.spec` and the
+  project-local `.buildozer` dir at the start *and* end of every invocation
+  (`--init` included) unless `--keep-deployment-files` is passed — so any fix
+  that needs to *survive* across invocations can't live in `buildozer.spec`.
+  Concretely this means there's no way to carry a `buildozer.spec` edit (like
+  `android.skip_update` or `android.accept_sdk_license`) from one step to the
+  next; see `scripts/patch_buildozer_build_tools.py`, which instead patches
+  the installed `buildozer` package itself — that's the one thing that *does*
+  persist for the rest of the job.
+* `buildozer==1.6.0` has a real bug: it always installs "the latest"
+  build-tools by sorting every version the SDK repo lists (pre-releases
+  included), then rebuilds the package id from `str()` of the parsed
+  `packaging.version.Version` — which silently drops the hyphen in
+  pre-release ids like `38.0.0-rc2` → `38.0.0rc2`, a package id that doesn't
+  exist. `scripts/patch_buildozer_build_tools.py` fixes this, and also makes
+  it prefer the latest *final* release over a pre-release (pre-releases carry
+  their own separate license prompt), and makes it always auto-accept SDK
+  license prompts (unattended CI always wants that anyway).
+* p4a's `libffi` recipe needs `libltdl-dev` (not just `libtool`) or its
+  `autoreconf` fails with `possibly undefined macro: LT_SYS_SYMBOL_USCORE` —
+  a [known libffi/autoconf issue](https://github.com/libffi/libffi/issues/210),
+  unrelated to anything TuneSpark- or Qt-specific.
+
+If a future run fails somewhere new, the same approach applies: open the
+failed step's full log (`gh run view --job=<id> --log`), find the actual
+underlying error (the overall `pyside6-android-deploy` process can exit 0
+even when the real build failed internally — it only prints the traceback,
+it doesn't propagate it — so judge by whether an APK was produced/uploaded,
+not by the step's green checkmark), and fix that specific thing.
 
 ## Building locally instead
 
