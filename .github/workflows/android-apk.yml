@@ -35,7 +35,14 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          # Qt for Python 6.12's own docs/community notes say JDK 21+ is
+          # required for this Qt release's Android toolchain (JDK 17 was
+          # fine for earlier Qt releases) -- JDK 17 doesn't hard-fail here,
+          # but is the leading suspect for the libc++_shared.so bundled into
+          # the APK being a mismatched, much smaller file than either the
+          # NDK's own copy or what libQt6Multimedia actually needs (see the
+          # diagnostic step's findings in the commit history).
+          java-version: "21"
 
       - name: System packages buildozer/p4a need
         run: |
