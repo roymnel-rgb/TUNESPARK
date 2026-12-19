@@ -40,8 +40,14 @@ jobs:
       - name: System packages buildozer/p4a need
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq autoconf libtool pkg-config zlib1g-dev \
-            libncurses-dev libffi-dev libssl-dev unzip build-essential
+          # libltdl-dev provides libtool's ltdl m4 macros (LT_SYS_SYMBOL_USCORE
+          # and friends) -- without it, p4a's libffi recipe fails autoreconf
+          # with "possibly undefined macro: LT_SYS_SYMBOL_USCORE" (confirmed
+          # via a real CI run; this is a known libffi/autoconf gotcha, fixed
+          # the same way upstream: https://github.com/libffi/libffi/issues/210).
+          sudo apt-get install -y -qq autoconf automake libtool libltdl-dev \
+            pkg-config zlib1g-dev libncurses-dev libffi-dev libssl-dev \
+            unzip build-essential
 
       - name: Pin PySide6 to the version this app was built against
         id: pyside
