@@ -141,7 +141,10 @@ jobs:
       - name: Diagnose the QtMultimedia libc++ symbol mismatch (crash on real device)
         if: always()
         run: |
-          set +x
+          # GH Actions runs this under `bash -e`; grep returning 1 for "no
+          # match" (expected, informative output here, not a real error)
+          # would otherwise kill the whole step on the first candidate.
+          set +e
           echo "== Every libc++_shared.so under the NDK cache / build tree, and whether it defines __hash_memory =="
           find "$HOME" "$GITHUB_WORKSPACE" /opt -xdev -name "libc++_shared.so" 2>/dev/null | sort -u | while read -r f; do
             sz=$(stat -c%s "$f" 2>/dev/null)
