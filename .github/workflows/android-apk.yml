@@ -88,10 +88,35 @@ jobs:
       # NDK r28c and the Android command-line tools are downloaded straight
       # from dl.google.com by pyside6-android-deploy/buildozer themselves
       # (NDK cached under ~/.pyside6_android_deploy, SDK under
-      # ~/.buildozer/android/platform/android-sdk) when --ndk-path/--sdk-path
-      # are omitted, so there's no separate Android SDK setup step here.
-      - name: Generate pysidedeploy.spec / buildozer.spec (no build yet)
+      # <project>/.buildozer/android/platform/android-sdk) when
+      # --ndk-path/--sdk-path are omitted, so there's no separate Android SDK
+      # setup step here.
+      #
+      # Only ONE pyside6-android-deploy invocation is used for the real build
+      # (below) -- not a generate-then-patch-then-build sequence. That's
+      # deliberate: every invocation of the tool, --init included, ends by
+      # unconditionally deleting buildozer.spec and the project-local
+      # .buildozer dir (see android_deploy.py's main(): a bare `finally:
+      # cleanup(...)` runs after every call unless --keep-deployment-files is
+      # passed), so a buildozer.spec edited in a separate step would just be
+      # wiped and regenerated from scratch by the next invocation anyway.
+      # Confirmed by running it and seeing "buildozer.spec removed" in the
+      # log right after "File buildozer.spec created".
+      #
+      # buildozer itself has a real upstream bug independent of all that: its
+      # "install the latest build-tools" step can request a malformed,
+      # nonexistent package id (see scripts/patch_buildozer_build_tools.py
+      # for the full story -- confirmed via a real CI run's
+      # "Failed to find package build-tools;..." error, then fixed and
+      # verified against buildozer's actual source). That script patches the
+      # installed buildozer package directly, which is the one thing that
+      # *does* survive pyside6-android-deploy's cleanup (it's installed into
+      # the runner's site-packages, not the project dir), so it only needs
+      # to run once, right after buildozer itself gets installed.
+      - name: Install buildozer (so we can patch it) and generate pysidedeploy.spec
         run: |
+          pip install --quiet "buildozer==1.6.0"
+          python3 scripts/patch_buildozer_build_tools.py
           pyside6-android-deploy --init -f \
             --name TuneSpark \
             --wheel-pyside "${{ steps.wheels.outputs.pyside_whl }}" \
@@ -99,50 +124,7 @@ jobs:
             --extra-ignore-dirs tests,packaging,docs \
             -v
 
-      - name: First build attempt (expected to fail -- just bootstraps the Android SDK)
-        run: |
-          pyside6-android-deploy -f -c pysidedeploy.spec \
-            --wheel-pyside "${{ steps.wheels.outputs.pyside_whl }}" \
-            --wheel-shiboken "${{ steps.wheels.outputs.shiboken_whl }}" \
-            -v || true
-
-      - name: Work around buildozer's build-tools auto-update bug
-        run: |
-          set -euo pipefail
-          # buildozer's own "install the latest build-tools" step picks whatever
-          # the SDK repo lists as highest by version-sort, pre-releases included,
-          # then reinstalls that choice as a normalised string (python
-          # `packaging.version`'s str() silently drops the hyphen in e.g.
-          # "38.0.0-rc2" -> "38.0.0rc2"), which isn't a package id the repo
-          # actually has -- so the build fails outright whenever the newest
-          # build-tools release the SDK currently lists happens to be a
-          # pre-release with no final release yet (true as of this writing:
-          # 38.0.0 only has rc1/rc2). Confirmed by running the first attempt
-          # above and reading its "Failed to find package build-tools;..."
-          # error. Fix: install a real, final build-tools version ourselves
-          # (the bootstrap step above already got as far as downloading
-          # buildozer's own cmdline-tools/sdkmanager, failed build-tools
-          # install aside), then tell buildozer not to try "updating" past it.
-          SDK_DIR="$HOME/.buildozer/android/platform/android-sdk"
-          SDKMANAGER="$SDK_DIR/tools/bin/sdkmanager"
-          if [ ! -x "$SDKMANAGER" ]; then
-            echo "::error::Expected $SDKMANAGER from the bootstrap attempt above, but it's not there."
-            echo "buildozer's own SDK layout may have changed -- find the real path in the previous"
-            echo "step's log (search for 'sdkmanager') and fix SDKMANAGER above."
-            exit 1
-          fi
-          yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" "build-tools;36.1.0" "platform-tools" || true
-          # buildozer.spec ships this commented out (# android.skip_update = False);
-          # uncomment/set it (sed, not a Python heredoc, to sidestep YAML indentation
-          # inside a heredoc being taken as part of the Python source).
-          if grep -qE '^[[:space:]]*#?[[:space:]]*android\.skip_update[[:space:]]*=' buildozer.spec; then
-            sed -i -E 's/^[[:space:]]*#?[[:space:]]*android\.skip_update[[:space:]]*=.*/android.skip_update = True/' buildozer.spec
-          else
-            sed -i '/^\[app\]/a android.skip_update = True' buildozer.spec
-          fi
-          grep -n "android.skip_update" buildozer.spec
-
-      - name: Build the APK (real attempt)
+      - name: Build the APK
         run: |
           pyside6-android-deploy -f -c pysidedeploy.spec \
             --wheel-pyside "${{ steps.wheels.outputs.pyside_whl }}" \
