@@ -86,16 +86,68 @@ jobs:
           echo "shiboken_whl=android-wheels/${SHIBOKEN_WHL}" >> "$GITHUB_OUTPUT"
 
       # NDK r28c and the Android command-line tools are downloaded straight
-      # from dl.google.com by pyside6-android-deploy itself (cached under
-      # ~/.pyside6_android_deploy) when --ndk-path/--sdk-path are omitted, so
-      # there's no separate Android SDK setup step needed here.
-      - name: Build the APK
+      # from dl.google.com by pyside6-android-deploy/buildozer themselves
+      # (NDK cached under ~/.pyside6_android_deploy, SDK under
+      # ~/.buildozer/android/platform/android-sdk) when --ndk-path/--sdk-path
+      # are omitted, so there's no separate Android SDK setup step here.
+      - name: Generate pysidedeploy.spec / buildozer.spec (no build yet)
         run: |
-          pyside6-android-deploy -f \
+          pyside6-android-deploy --init -f \
             --name TuneSpark \
             --wheel-pyside "${{ steps.wheels.outputs.pyside_whl }}" \
             --wheel-shiboken "${{ steps.wheels.outputs.shiboken_whl }}" \
             --extra-ignore-dirs tests,packaging,docs \
+            -v
+
+      - name: First build attempt (expected to fail -- just bootstraps the Android SDK)
+        run: |
+          pyside6-android-deploy -f -c pysidedeploy.spec \
+            --wheel-pyside "${{ steps.wheels.outputs.pyside_whl }}" \
+            --wheel-shiboken "${{ steps.wheels.outputs.shiboken_whl }}" \
+            -v || true
+
+      - name: Work around buildozer's build-tools auto-update bug
+        run: |
+          set -euo pipefail
+          # buildozer's own "install the latest build-tools" step picks whatever
+          # the SDK repo lists as highest by version-sort, pre-releases included,
+          # then reinstalls that choice as a normalised string (python
+          # `packaging.version`'s str() silently drops the hyphen in e.g.
+          # "38.0.0-rc2" -> "38.0.0rc2"), which isn't a package id the repo
+          # actually has -- so the build fails outright whenever the newest
+          # build-tools release the SDK currently lists happens to be a
+          # pre-release with no final release yet (true as of this writing:
+          # 38.0.0 only has rc1/rc2). Confirmed by running the first attempt
+          # above and reading its "Failed to find package build-tools;..."
+          # error. Fix: install a real, final build-tools version ourselves
+          # (the bootstrap step above already got as far as downloading
+          # buildozer's own cmdline-tools/sdkmanager, failed build-tools
+          # install aside), then tell buildozer not to try "updating" past it.
+          SDK_DIR="$HOME/.buildozer/android/platform/android-sdk"
+          SDKMANAGER="$SDK_DIR/tools/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            echo "::error::Expected $SDKMANAGER from the bootstrap attempt above, but it's not there."
+            echo "buildozer's own SDK layout may have changed -- find the real path in the previous"
+            echo "step's log (search for 'sdkmanager') and fix SDKMANAGER above."
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" "build-tools;36.1.0" "platform-tools" || true
+          python3 - "$PWD/buildozer.spec" <<'PY'
+          import configparser, sys
+          path = sys.argv[1]
+          p = configparser.ConfigParser(comment_prefixes="#", strict=False, allow_no_value=True)
+          p.read(path)
+          p.set("app", "android.skip_update", "True")
+          with open(path, "w") as f:
+              p.write(f, space_around_delimiters=True)
+          print("Set android.skip_update = True in", path)
+          PY
+
+      - name: Build the APK (real attempt)
+        run: |
+          pyside6-android-deploy -f -c pysidedeploy.spec \
+            --wheel-pyside "${{ steps.wheels.outputs.pyside_whl }}" \
+            --wheel-shiboken "${{ steps.wheels.outputs.shiboken_whl }}" \
             -v
 
       - name: Find and upload the APK
