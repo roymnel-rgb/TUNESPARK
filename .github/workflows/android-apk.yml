@@ -132,16 +132,15 @@ jobs:
             exit 1
           fi
           yes | "$SDKMANAGER" --sdk_root="$SDK_DIR" "build-tools;36.1.0" "platform-tools" || true
-          python3 - "$PWD/buildozer.spec" <<'PY'
-          import configparser, sys
-          path = sys.argv[1]
-          p = configparser.ConfigParser(comment_prefixes="#", strict=False, allow_no_value=True)
-          p.read(path)
-          p.set("app", "android.skip_update", "True")
-          with open(path, "w") as f:
-              p.write(f, space_around_delimiters=True)
-          print("Set android.skip_update = True in", path)
-          PY
+          # buildozer.spec ships this commented out (# android.skip_update = False);
+          # uncomment/set it (sed, not a Python heredoc, to sidestep YAML indentation
+          # inside a heredoc being taken as part of the Python source).
+          if grep -qE '^[[:space:]]*#?[[:space:]]*android\.skip_update[[:space:]]*=' buildozer.spec; then
+            sed -i -E 's/^[[:space:]]*#?[[:space:]]*android\.skip_update[[:space:]]*=.*/android.skip_update = True/' buildozer.spec
+          else
+            sed -i '/^\[app\]/a android.skip_update = True' buildozer.spec
+          fi
+          grep -n "android.skip_update" buildozer.spec
 
       - name: Build the APK (real attempt)
         run: |
