@@ -19,6 +19,7 @@ on:
       - "tunespark/**"
       - "main.py"
       - "requirements-android.txt"
+      - "scripts/**"
       - ".github/workflows/android-apk.yml"
 
 jobs:
