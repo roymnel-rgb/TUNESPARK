@@ -138,6 +138,38 @@ jobs:
             --wheel-shiboken "${{ steps.wheels.outputs.shiboken_whl }}" \
             -v
 
+      - name: Diagnose the QtMultimedia libc++ symbol mismatch (crash on real device)
+        if: always()
+        run: |
+          set +x
+          echo "== Every libc++_shared.so under the NDK cache / build tree, and whether it defines __hash_memory =="
+          find "$HOME" "$GITHUB_WORKSPACE" /opt -xdev -name "libc++_shared.so" 2>/dev/null | sort -u | while read -r f; do
+            sz=$(stat -c%s "$f" 2>/dev/null)
+            has_sym=$(nm -D --defined-only "$f" 2>/dev/null | grep -c "_ZNSt6__ndk113__hash_memoryEPKvm")
+            echo "  $f  (size=$sz bytes, defines __hash_memory: $has_sym)"
+          done
+
+          APK=$(find . -name "*.apk" -not -path "*/dist-apk/*" | head -1)
+          echo
+          echo "== Inspecting the built APK: $APK =="
+          if [ -n "$APK" ]; then
+            rm -rf /tmp/apk_inspect && mkdir -p /tmp/apk_inspect
+            unzip -q -o "$APK" "lib/arm64-v8a/libc++_shared.so" "lib/arm64-v8a/libQt6Multimedia_arm64-v8a.so" -d /tmp/apk_inspect || echo "  (unzip of those paths failed -- listing what's actually in lib/arm64-v8a/ instead)"
+            unzip -l "$APK" | grep "lib/arm64-v8a/" | head -60
+            echo
+            echo "-- bundled libc++_shared.so: does it define __hash_memory? --"
+            if [ -f /tmp/apk_inspect/lib/arm64-v8a/libc++_shared.so ]; then
+              stat -c%s /tmp/apk_inspect/lib/arm64-v8a/libc++_shared.so
+              nm -D --defined-only /tmp/apk_inspect/lib/arm64-v8a/libc++_shared.so | grep "hash_memory" || echo "  NOT FOUND -- this is an older libc++ than Qt6Multimedia needs"
+            fi
+            echo "-- libQt6Multimedia_arm64-v8a.so: does it reference __hash_memory as undefined (needs it from libc++)? --"
+            if [ -f /tmp/apk_inspect/lib/arm64-v8a/libQt6Multimedia_arm64-v8a.so ]; then
+              nm -D --undefined-only /tmp/apk_inspect/lib/arm64-v8a/libQt6Multimedia_arm64-v8a.so | grep "hash_memory" || echo "  (none -- unexpected, doesn't match the on-device crash)"
+            fi
+          else
+            echo "No APK found to inspect."
+          fi
+
       - name: Find and upload the APK
         if: always()
         run: |
