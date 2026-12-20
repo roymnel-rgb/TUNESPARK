@@ -99,6 +99,32 @@ jobs:
           echo "pyside_whl=android-wheels/${PYSIDE_WHL}" >> "$GITHUB_OUTPUT"
           echo "shiboken_whl=android-wheels/${SHIBOKEN_WHL}" >> "$GITHUB_OUTPUT"
 
+      # Before assuming the NDK is the only place a compatible libc++_shared.so
+      # could live, check whether Qt's own Android wheel bundles its own copy
+      # (built in lockstep with libQt6Multimedia, which could plausibly have
+      # the symbol even if the NDK's copies don't). This needs no NDK/build,
+      # so it runs immediately after the wheels are downloaded. Results are
+      # left on disk under /tmp/wheel_libcxx for the verification step below
+      # to re-check later with the NDK's own llvm-nm.
+      - name: Search the Qt Android wheels for a bundled libc++_shared.so
+        run: |
+          set +e
+          mkdir -p /tmp/wheel_libcxx
+          echo "== Scanning android-wheels/*.whl for a bundled libc++_shared.so =="
+          for whl in android-wheels/*.whl; do
+            echo "-- $whl --"
+            unzip -l "$whl" | grep -i "libc++_shared\.so$" || echo "  (none bundled)"
+          done
+          echo
+          echo "== Extracting any found copies =="
+          for whl in android-wheels/*.whl; do
+            for m in $(unzip -l "$whl" | awk '{print $NF}' | grep -i "libc++_shared\.so$"); do
+              out="/tmp/wheel_libcxx/$(basename "$whl")__$(echo "$m" | tr '/' '_')"
+              unzip -p "$whl" "$m" > "$out" 2>/dev/null && echo "  extracted $m -> $out ($(stat -c%s "$out") bytes)"
+            done
+          done
+          ls -la /tmp/wheel_libcxx/ 2>/dev/null || echo "  no candidates extracted from either wheel"
+
       # NDK r28c and the Android command-line tools are downloaded straight
       # from dl.google.com by pyside6-android-deploy/buildozer themselves
       # (NDK cached under ~/.pyside6_android_deploy, SDK under
@@ -138,48 +164,16 @@ jobs:
             --extra-ignore-dirs tests,packaging,docs \
             -v
 
-      # Qt's official Android wheel for this Qt release ships a
-      # libQt6Multimedia_arm64-v8a.so that references a libc++ symbol
-      # (__hash_memory) which genuinely does not exist in any libc++_shared.so
-      # that NDK r28c's own toolchain provides (confirmed by inspecting every
-      # architecture's copy directly inside a prior CI run) -- not a file
-      # that got bundled wrong, but a real version gap between this Qt
-      # release's prebuilt Multimedia module and the NDK pyside6-android-deploy
-      # is pinned to (itself required for 16 KB page-size support on Android
-      # 15+, so it can't just be bumped). The result is an UnsatisfiedLinkError
-      # crash at startup, before any app code runs, confirmed from a real
-      # device's logcat.
-      #
-      # player.py already guards its QtMultimedia import in a try/except and
-      # falls back to HAVE_QTAUDIO = False, so the app itself tolerates this
-      # module being absent -- it just means no in-app audio playback on
-      # Android until Qt's own Android wheel catches up. Dropping it from the
-      # modules list here (the officially documented way to exclude a Qt
-      # module -- see pysidedeploy.spec's [qt] "modules" key) stops QtLoader
-      # from ever trying to dlopen the broken library, which is what actually
-      # crashes.
-      - name: Exclude QtMultimedia from the Android build (see comment above)
-        run: |
-          python3 - <<'PYEOF'
-          import re
-          path = "pysidedeploy.spec"
-          with open(path) as f:
-              text = f.read()
-          def strip_multimedia(m):
-              mods = [x.strip() for x in m.group(2).split(",") if x.strip()]
-              kept = [x for x in mods if "multimedia" not in x.lower()]
-              print(f"  modules before: {mods}")
-              print(f"  modules after:  {kept}")
-              return m.group(1) + ",".join(kept)
-          new_text, n = re.subn(r'^(modules\s*=\s*)(.*)$', strip_multimedia, text, flags=re.MULTILINE)
-          if n == 0:
-              print("WARNING: no 'modules =' line found in pysidedeploy.spec -- nothing changed")
-          with open(path, "w") as f:
-              f.write(new_text)
-          PYEOF
-          echo "--- resulting [qt] section ---"
-          grep -A5 "^\[qt\]" pysidedeploy.spec || true
-
+      # NOTE: an earlier attempt removed "Multimedia" from pysidedeploy.spec's
+      # [qt] "modules" line to keep QtLoader from ever dlopen-ing the broken
+      # library. That was verified (via the step below, after the fact) to
+      # NOT work: the built APK still contained libQt6Multimedia_arm64-v8a.so,
+      # libQt6MultimediaWidgets, libQt6MultimediaQuick and QtMultimedia.abi3.so
+      # regardless -- "modules" doesn't control what buildozer/p4a bundles for
+      # an Android build the way it controls desktop (nuitka) deployment. So
+      # the build below is intentionally left building the full, unmodified
+      # app (all Qt modules included), and the real fix/workaround is applied
+      # to the built APK directly, with verification, in the step after it.
       - name: Build the APK
         run: |
           pyside6-android-deploy -f -c pysidedeploy.spec \
@@ -187,46 +181,173 @@ jobs:
             --wheel-shiboken "${{ steps.wheels.outputs.shiboken_whl }}" \
             -v
 
-      - name: Diagnose the QtMultimedia libc++ symbol mismatch (crash on real device)
+      # This step does three things, in order, and refuses to silently upload
+      # anything it hasn't verified:
+      #   1. Re-checks every libc++_shared.so this build has access to (NDK
+      #      r28c's own copies, PLUS the copies extracted from Qt's wheels
+      #      earlier) using the NDK's OWN llvm-nm, not the runner's generic nm.
+      #   2. If ANY of them actually define __hash_memory, patches that exact
+      #      file into every libc++_shared.so slot inside the built APK (a
+      #      real fix: Qt Multimedia keeps working), then re-extracts it from
+      #      the patched APK and re-checks with llvm-nm again -- so "patched"
+      #      is never just asserted, it's re-derived from the actual output.
+      #   3. If NONE of them do (i.e. no compatible runtime exists anywhere
+      #      this build can reach), it deletes the specific broken Multimedia
+      #      libraries from the APK instead -- a disclosed workaround, not a
+      #      fix -- and re-lists the APK afterward to confirm they're actually
+      #      gone rather than trusting the delete silently.
+      # Either way, any zip edit invalidates the existing signature, so the
+      # result is always re-zipaligned and re-signed with the debug keystore
+      # before it's handed to the upload step. If the signing tools or
+      # keystore can't be found, it does NOT guess -- it leaves the original,
+      # unmodified (still broken) APK in place and says so plainly, rather
+      # than upload something unverified.
+      - name: Verify native libc++ symbol compatibility, then patch or strip Qt Multimedia
         if: always()
         run: |
-          # GH Actions runs this under `bash -e`; grep returning 1 for "no
-          # match" (expected, informative output here, not a real error)
-          # would otherwise kill the whole step on the first candidate.
-          set +e
-          echo "== Every libc++_shared.so under the NDK cache / build tree, and whether it defines __hash_memory =="
-          find "$HOME" "$GITHUB_WORKSPACE" /opt -xdev -name "libc++_shared.so" 2>/dev/null | sort -u | while read -r f; do
-            sz=$(stat -c%s "$f" 2>/dev/null)
-            has_sym=$(nm -D --defined-only "$f" 2>/dev/null | grep -c "_ZNSt6__ndk113__hash_memoryEPKvm")
-            echo "  $f  (size=$sz bytes, defines __hash_memory: $has_sym)"
+          set +e   # grep "no match" (exit 1) is expected/informative here, not a real failure
+          SYM="_ZNSt6__ndk113__hash_memoryEPKvm"
+
+          NDK_ROOT=$(find "$HOME" "$GITHUB_WORKSPACE" -maxdepth 6 -type d -name "android-ndk-r28c" 2>/dev/null | head -1)
+          LLVM_NM="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm"
+          [ -x "$LLVM_NM" ] && NM="$LLVM_NM" || NM="nm"
+          echo "Using nm: $NM (NDK root: ${NDK_ROOT:-<not found>})"
+
+          echo
+          echo "== Checking every libc++_shared.so under the NDK cache / build tree =="
+          find "$HOME" "$GITHUB_WORKSPACE" /opt -xdev -name "libc++_shared.so" 2>/dev/null | sort -u > /tmp/ndk_libcxx_candidates.txt
+          while read -r f; do
+            [ -f "$f" ] || continue
+            has_sym=$("$NM" -D --defined-only "$f" 2>/dev/null | grep -c "$SYM")
+            echo "  $f  (size=$(stat -c%s "$f" 2>/dev/null), defines __hash_memory: $has_sym)"
+          done < /tmp/ndk_libcxx_candidates.txt
+
+          echo
+          echo "== Checking copies extracted from the Qt wheels earlier =="
+          find /tmp/wheel_libcxx -type f 2>/dev/null | sort > /tmp/wheel_libcxx_candidates.txt
+          while read -r f; do
+            has_sym=$("$NM" -D --defined-only "$f" 2>/dev/null | grep -c "$SYM")
+            echo "  $f  (size=$(stat -c%s "$f" 2>/dev/null), defines __hash_memory: $has_sym)"
+          done < /tmp/wheel_libcxx_candidates.txt
+          [ -s /tmp/wheel_libcxx_candidates.txt ] || echo "  (none extracted earlier)"
+
+          echo
+          echo "== Picking the first candidate that actually defines __hash_memory =="
+          COMPATIBLE=""
+          cat /tmp/ndk_libcxx_candidates.txt /tmp/wheel_libcxx_candidates.txt 2>/dev/null | while read -r f; do
+            [ -f "$f" ] || continue
+            has_sym=$("$NM" -D --defined-only "$f" 2>/dev/null | grep -c "$SYM")
+            if [ "$has_sym" -gt 0 ]; then
+              echo "$f" > /tmp/compatible_libcxx_path.txt
+              break
+            fi
           done
+          if [ -s /tmp/compatible_libcxx_path.txt ]; then
+            COMPATIBLE=$(cat /tmp/compatible_libcxx_path.txt)
+            echo "  FOUND: $COMPATIBLE"
+          else
+            echo "  NONE FOUND anywhere this build can reach (NDK r28c's own copies, or either Qt wheel)."
+            echo "  This confirms a genuine, currently-unresolved version gap between this Qt release's"
+            echo "  prebuilt Multimedia module and every C++ runtime available to this build -- not"
+            echo "  something fixable by repackaging what we already have."
+          fi
 
           APK=$(find . -name "*.apk" -not -path "*/dist-apk/*" | head -1)
           echo
-          echo "== Inspecting the built APK: $APK =="
-          if [ -n "$APK" ]; then
-            rm -rf /tmp/apk_inspect && mkdir -p /tmp/apk_inspect
-            unzip -q -o "$APK" "lib/arm64-v8a/libc++_shared.so" "lib/arm64-v8a/libQt6Multimedia_arm64-v8a.so" -d /tmp/apk_inspect || echo "  (unzip of those paths failed -- listing what's actually in lib/arm64-v8a/ instead)"
-            unzip -l "$APK" | grep "lib/arm64-v8a/" | head -60
+          echo "== Built APK: ${APK:-<none found>} =="
+          mkdir -p dist-apk
+          if [ -z "$APK" ]; then
+            echo "No APK found -- nothing to verify or upload."
+            exit 0
+          fi
+
+          WORK=/tmp/apk_fix
+          rm -rf "$WORK" && mkdir -p "$WORK"
+          FULL_APK="$WORK/work.apk"
+          cp "$APK" "$FULL_APK"
+
+          if [ -n "$COMPATIBLE" ]; then
+            ACTION="patched"
             echo
-            echo "-- bundled libc++_shared.so: does it define __hash_memory? --"
-            if [ -f /tmp/apk_inspect/lib/arm64-v8a/libc++_shared.so ]; then
-              stat -c%s /tmp/apk_inspect/lib/arm64-v8a/libc++_shared.so
-              nm -D --defined-only /tmp/apk_inspect/lib/arm64-v8a/libc++_shared.so | grep "hash_memory" || echo "  NOT FOUND -- this is an older libc++ than Qt6Multimedia needs"
-            fi
-            echo "-- libQt6Multimedia_arm64-v8a.so: does it reference __hash_memory as undefined (needs it from libc++)? --"
-            if [ -f /tmp/apk_inspect/lib/arm64-v8a/libQt6Multimedia_arm64-v8a.so ]; then
-              nm -D --undefined-only /tmp/apk_inspect/lib/arm64-v8a/libQt6Multimedia_arm64-v8a.so | grep "hash_memory" || echo "  (none -- unexpected, doesn't match the on-device crash)"
+            echo "== Patching: replacing every bundled libc++_shared.so with the compatible copy =="
+            mkdir -p "$WORK/stage"
+            for entry in $(unzip -l "$FULL_APK" | awk '{print $NF}' | grep -E "^lib/.*/libc\+\+_shared\.so$"); do
+              echo "  replacing $entry"
+              mkdir -p "$WORK/stage/$(dirname "$entry")"
+              cp "$COMPATIBLE" "$WORK/stage/$entry"
+              ( cd "$WORK/stage" && zip -X -q -0 "$FULL_APK" "$entry" )
+            done
+          else
+            ACTION="stripped"
+            echo
+            echo "== No compatible runtime available -- deleting the broken Multimedia libraries instead =="
+            zip -d "$FULL_APK" \
+              "lib/*/libQt6Multimedia_*.so" \
+              "lib/*/libQt6MultimediaWidgets_*.so" \
+              "lib/*/libQt6MultimediaQuick_*.so" \
+              "lib/*/QtMultimedia.abi3.so"
+          fi
+
+          echo
+          echo "== Re-aligning and re-signing (any zip edit invalidates the existing signature) =="
+          BUILD_TOOLS_DIR=$(find "$HOME" "$GITHUB_WORKSPACE" -maxdepth 8 -type f -name "zipalign" 2>/dev/null | sort -V | tail -1 | xargs -r dirname)
+          ZIPALIGN="$BUILD_TOOLS_DIR/zipalign"
+          APKSIGNER="$BUILD_TOOLS_DIR/apksigner"
+          DEBUG_KEYSTORE=$(find "$HOME" -maxdepth 4 -name "debug.keystore" 2>/dev/null | head -1)
+          echo "zipalign: $ZIPALIGN (ok: $([ -x "$ZIPALIGN" ] && echo yes || echo no))"
+          echo "apksigner: $APKSIGNER (ok: $([ -x "$APKSIGNER" ] && echo yes || echo no))"
+          echo "debug keystore: ${DEBUG_KEYSTORE:-<not found>}"
+
+          FINAL_APK=""
+          if [ -x "$ZIPALIGN" ] && [ -x "$APKSIGNER" ] && [ -n "$DEBUG_KEYSTORE" ]; then
+            "$ZIPALIGN" -f -p 4 "$FULL_APK" "$WORK/aligned.apk" \
+              && "$APKSIGNER" sign --ks "$DEBUG_KEYSTORE" --ks-pass pass:android --key-pass pass:android \
+                   --ks-key-alias androiddebugkey --out "$WORK/signed.apk" "$WORK/aligned.apk"
+            [ -f "$WORK/signed.apk" ] && FINAL_APK="$WORK/signed.apk"
+          fi
+
+          if [ -z "$FINAL_APK" ]; then
+            echo "  Could not re-align/re-sign (missing tooling) -- uploading the ORIGINAL, UNMODIFIED,"
+            echo "  still-crashing APK instead of guessing. The $ACTION change above was NOT applied."
+            cp "$APK" "dist-apk/$(basename "$APK")"
+            exit 0
+          fi
+
+          echo
+          echo "== Final verification of the exact APK about to be uploaded (action: $ACTION) =="
+          if [ "$ACTION" = "patched" ]; then
+            rm -rf "$WORK/verify" && mkdir -p "$WORK/verify"
+            entry=$(unzip -l "$FINAL_APK" | awk '{print $NF}' | grep -E "^lib/.*/libc\+\+_shared\.so$" | head -1)
+            unzip -q -o "$FINAL_APK" "$entry" -d "$WORK/verify"
+            if "$NM" -D --defined-only "$WORK/verify/$entry" 2>/dev/null | grep -q "$SYM"; then
+              echo "  VERIFIED: the packaged libc++_shared.so now defines __hash_memory."
+            else
+              echo "  NOT VERIFIED: symbol still missing after patch -- uploading original APK instead, not this one."
+              cp "$APK" "dist-apk/$(basename "$APK")"
+              exit 0
             fi
           else
-            echo "No APK found to inspect."
+            if unzip -l "$FINAL_APK" | grep -qi "multimedia"; then
+              echo "  NOT VERIFIED: Multimedia files still present after delete -- uploading original APK instead, not this one."
+              cp "$APK" "dist-apk/$(basename "$APK")"
+              exit 0
+            else
+              echo "  VERIFIED: no Multimedia libraries remain in the package."
+            fi
           fi
+
+          cp "$FINAL_APK" "dist-apk/$(basename "$APK" .apk)-${ACTION}.apk"
+          echo "Uploading the verified, $ACTION APK."
 
       - name: Find and upload the APK
         if: always()
         run: |
           mkdir -p dist-apk
-          find . -name "*.apk" -not -path "*/dist-apk/*" -exec cp -v {} dist-apk/ \; || true
+          # Only pick up an original, unmodified APK here if the previous step
+          # didn't already place a verified (patched/stripped) one in dist-apk/.
+          if ! find dist-apk -name "*.apk" -print -quit | grep -q .; then
+            find . -name "*.apk" -not -path "*/dist-apk/*" -exec cp -v {} dist-apk/ \; || true
+          fi
           ls -la dist-apk || true
 
       - uses: actions/upload-artifact@v4
