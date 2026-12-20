@@ -138,6 +138,48 @@ jobs:
             --extra-ignore-dirs tests,packaging,docs \
             -v
 
+      # Qt's official Android wheel for this Qt release ships a
+      # libQt6Multimedia_arm64-v8a.so that references a libc++ symbol
+      # (__hash_memory) which genuinely does not exist in any libc++_shared.so
+      # that NDK r28c's own toolchain provides (confirmed by inspecting every
+      # architecture's copy directly inside a prior CI run) -- not a file
+      # that got bundled wrong, but a real version gap between this Qt
+      # release's prebuilt Multimedia module and the NDK pyside6-android-deploy
+      # is pinned to (itself required for 16 KB page-size support on Android
+      # 15+, so it can't just be bumped). The result is an UnsatisfiedLinkError
+      # crash at startup, before any app code runs, confirmed from a real
+      # device's logcat.
+      #
+      # player.py already guards its QtMultimedia import in a try/except and
+      # falls back to HAVE_QTAUDIO = False, so the app itself tolerates this
+      # module being absent -- it just means no in-app audio playback on
+      # Android until Qt's own Android wheel catches up. Dropping it from the
+      # modules list here (the officially documented way to exclude a Qt
+      # module -- see pysidedeploy.spec's [qt] "modules" key) stops QtLoader
+      # from ever trying to dlopen the broken library, which is what actually
+      # crashes.
+      - name: Exclude QtMultimedia from the Android build (see comment above)
+        run: |
+          python3 - <<'PYEOF'
+          import re
+          path = "pysidedeploy.spec"
+          with open(path) as f:
+              text = f.read()
+          def strip_multimedia(m):
+              mods = [x.strip() for x in m.group(2).split(",") if x.strip()]
+              kept = [x for x in mods if "multimedia" not in x.lower()]
+              print(f"  modules before: {mods}")
+              print(f"  modules after:  {kept}")
+              return m.group(1) + ",".join(kept)
+          new_text, n = re.subn(r'^(modules\s*=\s*)(.*)$', strip_multimedia, text, flags=re.MULTILINE)
+          if n == 0:
+              print("WARNING: no 'modules =' line found in pysidedeploy.spec -- nothing changed")
+          with open(path, "w") as f:
+              f.write(new_text)
+          PYEOF
+          echo "--- resulting [qt] section ---"
+          grep -A5 "^\[qt\]" pysidedeploy.spec || true
+
       - name: Build the APK
         run: |
           pyside6-android-deploy -f -c pysidedeploy.spec \
